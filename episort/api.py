@@ -33,6 +33,7 @@ from typing import Callable, Iterator, Literal, Mapping, Optional, Sequence, Uni
 import requests
 
 from episort import identifier as engine
+from episort.audio_tracks import AudioTracks, classify_audio_tracks
 
 log = logging.getLogger("tv-identifier")
 
@@ -78,6 +79,7 @@ class IdentifyConfig:
     cache_dir: Optional[Path] = None   # reference subtitles; transcripts go next to it
     log_dir: Optional[Path] = None     # per-file match logs (none when unset)
     temp_dir: Optional[Path] = None    # audio clips and extracted subtitles
+    audio_tracks: bool = True          # check every file's audio tracks (evidence["audio"]), not just Whisper's
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None, **overrides) -> "IdentifyConfig":
@@ -186,7 +188,7 @@ def match_from_result(result: Mapping) -> EpisodeMatch:
         if result.get(name) is not None:
             evidence[name] = round(result[name], 4)
     for name in ("transcript_source", "words", "video_seconds", "window", "forced",
-                 "group_confirmed", "ai_response", "fill_note"):
+                 "group_confirmed", "ai_response", "fill_note", "audio"):
         if result.get(name) is not None:
             evidence[name] = result[name]
 
@@ -478,9 +480,67 @@ def identify(
                                               disc_totals, disc_window),
                     file_discs=[engine.infer_disc_number(p, folder) for p in group],
                 ))
+            if config.audio_tracks:  # the files whose text came from subtitles weren't checked yet
+                texts = _reference_texts(references)
+                for i, r in enumerate(results):
+                    if not r.get("audio") and r.get("path"):
+                        if progress is not None:
+                            progress(f"audio tracks of {Path(r['path']).name}", i / max(len(results), 1))
+                        found = _audio_or_none(Path(r["path"]), config, texts)
+                        if found is not None:
+                            r["audio"] = found.to_dict()
     finally:
         engine.ollama_stop(ollama)
     return matches_from_results(results)
+
+
+# ---------------------------------------------------------------------------
+# Audio tracks
+# ---------------------------------------------------------------------------
+def audio_tracks(
+    path: Union[str, Path],
+    *,
+    config: Optional[IdentifyConfig] = None,
+    references: Optional[Sequence[str]] = None,
+    media_info: Optional[Mapping] = None,
+    ffmpeg: str = "ffmpeg",
+    ffprobe: str = "ffprobe",
+) -> AudioTracks:
+    """Which of path's audio tracks is the soundtrack and which are commentaries
+    (episort.audio_tracks). A tie between two tracks that differ is settled by
+    transcribing a minute of each with config's Whisper settings (none when
+    config.whisper is "none" or there's no config), against the file's captions or
+    else references (reference subtitle texts). Commands run through the engine's
+    subprocess module, so a caller that swaps it records them too."""
+    transcribe = None
+    if config is not None and config.whisper != "none":
+        local = {"openai": True, "mlx": "mlx"}.get(config.whisper, False)
+        transcribe = engine.audio_transcriber(Path(path), config.resolved_whisper_model(), config.whisper_url,
+                                              local)
+    return classify_audio_tracks(path, media_info=media_info, ffmpeg=ffmpeg, ffprobe=ffprobe,
+                                 run=engine.subprocess.run, transcribe=transcribe, references=references)
+
+
+def _reference_texts(references: Mapping[str, Path]):
+    """The reference subtitles as text, read once and only if a tie needs them."""
+    cache: list[str] = []
+
+    def load() -> list[str]:
+        if not cache:
+            cache.extend(engine.srt_to_text(Path(p)) for p in references.values() if Path(p).exists())
+        return cache
+    return load
+
+
+def _audio_or_none(path: Path, config: IdentifyConfig, references) -> Optional[AudioTracks]:
+    try:
+        found = audio_tracks(path, config=config, references=references)
+    except Exception as exc:  # the audio check never stops an identification
+        log.warning(f"  Audio tracks of {path.name}: the check failed ({exc})")
+        return None
+    if len(found.tracks) > 1:
+        log.info(f"  Audio of {path.name}: {found.summary()}")
+    return found
 
 
 # ---------------------------------------------------------------------------

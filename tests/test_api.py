@@ -168,7 +168,9 @@ def test_progress_reports_each_file(season):
     seen = []
     api.identify(folder, show=show, config=config, progress=lambda msg, frac: seen.append((msg, frac)))
     assert [m for m, _ in seen[:3]] == [f"text of {f.name}" for f in files]
-    assert seen[-1] == ("matching", 1.0)
+    assert seen[3] == ("matching", 1.0)
+    # then each file whose audio Whisper didn't already check
+    assert [m for m, _ in seen[4:]] == [f"audio tracks of {f.name}" for f in files]
 
 
 def test_identify_errors_are_explicit(season, monkeypatch):

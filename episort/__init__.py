@@ -6,6 +6,7 @@ installed). As a library, see episort.api:
     from episort import IdentifyConfig, identify, apply_renames
 """
 
+from episort.audio_tracks import AudioTrack, AudioTracks, classify_audio_tracks
 from episort.api import (
     DEFAULT_TEMPLATE,
     EpisodeMatch,
@@ -13,6 +14,7 @@ from episort.api import (
     IdentifyError,
     Show,
     apply_renames,
+    audio_tracks,
     identify,
     load_show,
     match_from_result,
@@ -25,12 +27,16 @@ from episort.api import (
 __version__ = "0.2.0"
 
 __all__ = [
+    "AudioTrack",
+    "AudioTracks",
+    "classify_audio_tracks",
     "DEFAULT_TEMPLATE",
     "EpisodeMatch",
     "IdentifyConfig",
     "IdentifyError",
     "Show",
     "apply_renames",
+    "audio_tracks",
     "identify",
     "load_show",
     "match_from_result",
