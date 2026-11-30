@@ -70,6 +70,9 @@ import numpy as np
 import requests
 from rapidfuzz import fuzz, process
 
+from episort.audio_tracks import VERSION as AUDIO_TRACKS_VERSION
+from episort.audio_tracks import AudioTracks, classify_audio_tracks
+
 # ---------------------------------------------------------------------------
 # Optional dependency: openai-whisper
 # ---------------------------------------------------------------------------
@@ -1656,6 +1659,41 @@ def ocr_transcribe_subtitle_stream(
 # 7. Transcript pipeline
 # ---------------------------------------------------------------------------
 _TRANSCRIPT_SOURCES: dict[str, str] = {}
+# Which audio track Whisper heard, and which were commentaries (AudioTracks.to_dict()),
+# by file path; set when a transcript comes from Whisper.
+_AUDIO_CHOICES: dict[str, dict] = {}
+
+
+def audio_transcriber(mkv_path: Path, whisper_model: str, whisper_url: str, local_whisper):
+    """A transcriber for classify_audio_tracks: (stream, start s, seconds) -> text,
+    with the run's Whisper settings. Whisper takes whole minutes."""
+    def transcribe(stream: int, start: float, seconds: float) -> Optional[str]:
+        return transcribe_audio(mkv_path, whisper_model, max(1, round(seconds / 60)), whisper_url,
+                                local_whisper, skip_seconds=int(start), audio_stream=stream)
+    return transcribe
+
+
+def choose_audio_tracks(
+    mkv_path: Path,
+    media_info: dict,
+    whisper_model: str,
+    whisper_url: str,
+    local_whisper,
+    references=None,
+) -> Optional[AudioTracks]:
+    """Which track is the soundtrack and which are commentaries (episort.audio_tracks).
+    references: the season's reference subtitle paths, read only to settle a tie.
+    None when the check itself failed (the caller falls back to the tags)."""
+    paths = [Path(r) for r in references or []]
+    try:
+        return classify_audio_tracks(
+            mkv_path, media_info=media_info, run=subprocess.run,
+            transcribe=audio_transcriber(mkv_path, whisper_model, whisper_url, local_whisper),
+            references=(lambda: [srt_to_text(r) for r in paths if r.exists()]) if paths else None,
+        )
+    except Exception as exc:  # never let the audio check stop an identification
+        log.warning(f"  Audio tracks: the check failed ({exc}); choosing by tags")
+        return None
 
 
 def transcript_source(mkv_path: Path) -> Optional[str]:
@@ -1674,12 +1712,17 @@ def get_transcript(
     local_whisper: bool,
     initial_prompt: Optional[str] = None,
     no_ocr: bool = False,
+    references=None,
 ) -> tuple[Optional[str], float]:
     """
     Try embedded text subtitles first, then OCR any PGS (image) subtitles,
     fall back to Whisper transcription last. Returns (transcript,
     duration_seconds). transcript is None when the file should be skipped
     (too short, no usable content); duration_seconds is 0.0 in that case.
+
+    Whisper hears the soundtrack, not a commentary (choose_audio_tracks);
+    references (the season's reference subtitle paths) settle a tie between two
+    tracks that differ.
     """
     media_info = get_media_info(mkv_path)
     if not media_info:
@@ -1755,7 +1798,14 @@ def get_transcript(
         log.info("  No usable embedded subtitles and --no-whisper set. Skipping file.")
         return None, 0.0
 
-    audio_idx = find_best_audio_stream(media_info)
+    audio = choose_audio_tracks(mkv_path, media_info, whisper_model, whisper_url, local_whisper, references)
+    if audio is not None:
+        audio_idx = audio.main
+        _AUDIO_CHOICES[str(mkv_path)] = audio.to_dict()
+        if len(audio.tracks) > 1:
+            log.info(f"  Audio: {audio.summary()}")
+    else:
+        audio_idx = find_best_audio_stream(media_info)
     text = transcribe_audio(
         mkv_path, whisper_model, whisper_duration, whisper_url, local_whisper,
         skip_seconds=whisper_skip, audio_stream=audio_idx, initial_prompt=initial_prompt,
@@ -1833,7 +1883,7 @@ def _transcript_cache_key(
     raw = (
         f"{stable_path}|{st.st_size}|{st.st_mtime}|"
         f"{whisper_model}|{whisper_duration}|{whisper_skip}|{engine}|{initial_prompt or ''}|"
-        f"ocr:{no_ocr}"
+        f"ocr:{no_ocr}|audio:{AUDIO_TRACKS_VERSION}"
     )
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
@@ -1849,6 +1899,7 @@ def get_transcript_cached(
     transcript_cache_dir: Optional[Path],
     initial_prompt: Optional[str] = None,
     no_ocr: bool = False,
+    references=None,
 ) -> tuple[Optional[str], float]:
     """
     Wraps get_transcript with an on-disk cache keyed by file identity plus the
@@ -1862,7 +1913,7 @@ def get_transcript_cached(
     if transcript_cache_dir is None:
         return get_transcript(
             mkv_path, whisper_model, whisper_duration, whisper_skip, no_whisper,
-            whisper_url, local_whisper, initial_prompt, no_ocr,
+            whisper_url, local_whisper, initial_prompt, no_ocr, references=references,
         )
 
     key = _transcript_cache_key(
@@ -1876,6 +1927,8 @@ def get_transcript_cached(
             transcript, duration = data["transcript"], data["duration"]
             if data.get("source"):
                 _TRANSCRIPT_SOURCES[str(mkv_path)] = data["source"]
+            if data.get("audio"):
+                _AUDIO_CHOICES[str(mkv_path)] = data["audio"]
             log.info(f"  Using cached transcript ({len((transcript or '').split())} words)")
             return transcript, duration
         except (OSError, json.JSONDecodeError, KeyError):
@@ -1883,14 +1936,15 @@ def get_transcript_cached(
 
     transcript, duration = get_transcript(
         mkv_path, whisper_model, whisper_duration, whisper_skip, no_whisper,
-        whisper_url, local_whisper, initial_prompt, no_ocr,
+        whisper_url, local_whisper, initial_prompt, no_ocr, references=references,
     )
     if transcript is not None:
         try:
             transcript_cache_dir.mkdir(parents=True, exist_ok=True)
             cache_path.write_text(
                 json.dumps({"file": mkv_path.name, "transcript": transcript, "duration": duration,
-                            "source": _TRANSCRIPT_SOURCES.get(str(mkv_path))}),
+                            "source": _TRANSCRIPT_SOURCES.get(str(mkv_path)),
+                            "audio": _AUDIO_CHOICES.get(str(mkv_path))}),
                 encoding="utf-8",
             )
         except OSError:
@@ -3395,8 +3449,10 @@ def process_file(
     else:
         transcript, video_seconds = get_transcript(
             mkv_path, whisper_model, whisper_duration, whisper_skip, no_whisper,
-            whisper_url, local_whisper, no_ocr=no_ocr,
+            whisper_url, local_whisper, no_ocr=no_ocr, references=list(reference_subtitles.values()),
         )
+    if str(mkv_path) in _AUDIO_CHOICES:
+        result["audio"] = _AUDIO_CHOICES[str(mkv_path)]
     if transcript is None:
         result["status"] = "no_transcript"
         return result
@@ -3775,7 +3831,7 @@ def process_file_group(
             f, args.whisper_model, whisper_duration, args.whisper_skip, args.no_whisper,
             args.whisper_url, args.local_whisper,
             transcript_cache_dir, initial_prompt=initial_prompt,
-            no_ocr=args.no_ocr,
+            no_ocr=args.no_ocr, references=list(reference_subtitles.values()),
         ))
     if progress is not None:
         progress("matching", 1.0)

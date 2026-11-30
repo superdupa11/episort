@@ -50,6 +50,20 @@ apply_renames([m for m in matches if m.method == "direct"])   # S01E01.mkv, ...
 
 Each `EpisodeMatch` has the path, season, episode, title, confidence, a method (`direct`, `ai_fallback`, `filled` or `unmatched`) and the evidence behind it (top scores, where the text came from, the episode window, why a file wasn't matched). `episode_range` bounds the candidates, for example from a disc's title map.
 
+### Commentary tracks
+
+DVD rips name their audio tracks by layout ("Surround 5.1", "Stereo"), so a commentary rarely says so. Whisper always hears the soundtrack: `episort.audio_tracks` compares the tracks' sound (two mixes of one soundtrack correlate near 1, a commentary far lower), and settles a tie between two tracks that differ by transcribing a minute of each against the file's captions or the season's reference subtitles. When nothing settles it, the default track is used and no track is called a commentary.
+
+```python
+import episort
+
+found = episort.audio_tracks("B1.mkv", config=episort.IdentifyConfig(whisper="remote", whisper_url="http://speaches:8000"))
+print(found.summary())   # Track 1 (Surround 5.1) is the soundtrack; track 2 (Stereo) is a commentary (...)
+print(found.main, found.commentary, found.sure)
+```
+
+`identify()` reports every file's verdict in `evidence["audio"]`.
+
 ## Testing
 
 ```bash

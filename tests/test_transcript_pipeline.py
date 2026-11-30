@@ -80,7 +80,7 @@ def test_transcript_cache_hit_avoids_recomputation(tmp_path, monkeypatch):
 
     calls = []
 
-    def fake_get_transcript(mkv_path, model, duration, skip, no_whisper, whisper_url, local_whisper, initial_prompt=None, no_ocr=False):
+    def fake_get_transcript(mkv_path, model, duration, skip, no_whisper, whisper_url, local_whisper, initial_prompt=None, no_ocr=False, **kw):
         calls.append(1)
         return "the real transcript", 2640.0
 
@@ -101,7 +101,7 @@ def test_transcript_cache_miss_when_whisper_model_changes(tmp_path, monkeypatch)
 
     calls = []
 
-    def fake_get_transcript(mkv_path, model, duration, skip, no_whisper, whisper_url, local_whisper, initial_prompt=None, no_ocr=False):
+    def fake_get_transcript(mkv_path, model, duration, skip, no_whisper, whisper_url, local_whisper, initial_prompt=None, no_ocr=False, **kw):
         calls.append(model)
         return f"transcript from {model}", 100.0
 
@@ -119,7 +119,7 @@ def test_transcript_cache_none_dir_always_calls_through(tmp_path, monkeypatch):
 
     calls = []
 
-    def fake_get_transcript(mkv_path, model, duration, skip, no_whisper, whisper_url, local_whisper, initial_prompt=None, no_ocr=False):
+    def fake_get_transcript(mkv_path, model, duration, skip, no_whisper, whisper_url, local_whisper, initial_prompt=None, no_ocr=False, **kw):
         calls.append(1)
         return "x", 1.0
 
