@@ -64,6 +64,20 @@ print(found.main, found.commentary, found.sure)
 
 `identify()` reports every file's verdict in `evidence["audio"]`.
 
+### Title cards
+
+Cartoons and anime often show the episode's title on screen (Avatar's "CHAPTER ONE: THE BOY IN THE ICEBERG"). `check_title_cards()` reads a few of a show's files (one frame a second, the first six minutes and the last three) through an OCR and matches the text against the show's episode titles. It decides whether the titles are readable, and where they are (the opening or the end credits). Text that every file shows, like the show's name and the credits, is never taken for a title, and the numbers in a title must match ("Part 1" isn't "Part 2"). Pass the verdict to `identify()`: each file's title is read first, and only the files without a sure title go through dialogue, against the episodes no title took. A season whose titles all read never logs in to OpenSubtitles.
+
+```python
+cards = episort.check_title_cards(files, tvmaze_id=..., season=1, frames_dir="frames/")   # tesseract by default
+if cards.found:                         # look at frames/ first: each picture is the frame a title was read on
+    matches = identify(folder, tvmaze_id=..., season=1, title_cards=cards)   # method "title_card" where it read
+```
+
+The OCR is any `ocr(image_path) -> [OcrLine]`; tesseract (`brew install tesseract`) is the default.
+
+Japanese and Korean shows: with a TMDB key and id, `check_title_cards()` asks TMDB for the show's original language. For Japanese or Korean, it adds each episode's title in that language (`ep["titles"]["ja"]`, see `add_original_titles()`), so a card such as Death Note's 新生 matches "Rebirth". The OCR is then called as `ocr(image_path, languages=["ja", "en"])`, and the verdict's `languages` carries that choice over to `identify()`. That text is compared without spaces, and episode counters (第1話, 제1화) and brackets are ignored. Pieces on one row are joined left to right. A title shorter than four characters must be read on two frames. Tesseract needs the extra language data (`brew install tesseract-lang`). Apple Vision reads both languages without it.
+
 ## Testing
 
 ```bash
