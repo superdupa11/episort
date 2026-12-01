@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 from contextlib import contextmanager
@@ -33,11 +34,13 @@ from typing import Callable, Iterator, Literal, Mapping, Optional, Sequence, Uni
 import requests
 
 from episort import identifier as engine
+from episort import title_cards as title_cards_mod
 from episort.audio_tracks import AudioTracks, classify_audio_tracks
+from episort.title_cards import Ocr, TitleCards, TitleHit
 
 log = logging.getLogger("tv-identifier")
 
-Method = Literal["direct", "filled", "ai_fallback", "unmatched"]
+Method = Literal["direct", "filled", "ai_fallback", "title_card", "unmatched"]
 Progress = Callable[[str, float], None]
 EpisodeRange = Union[tuple[int, int], Mapping[Union[str, Path], tuple[int, int]]]
 
@@ -111,8 +114,9 @@ class EpisodeMatch:
 
     method: "direct" (confident text match), "ai_fallback" (the AI step picked
     it), "filled" (below threshold, mapped onto the best unclaimed episode:
-    weaker evidence, review it), "unmatched" (nothing qualified, or no usable
-    text: evidence["status"] says which).
+    weaker evidence, review it), "title_card" (the episode's title read on
+    screen: evidence["title_card"] says where and what), "unmatched" (nothing
+    qualified, or no usable text: evidence["status"] says which).
     """
 
     path: Path
@@ -160,6 +164,7 @@ class Show:
     tvmaze_id: Optional[int] = None
     tmdb_id: Optional[int] = None
     episodes: list[dict] = field(default_factory=list)
+    language: Optional[str] = None     # TMDB's original_language ("ja"), once add_original_titles looked
 
 
 # ---------------------------------------------------------------------------
@@ -170,8 +175,10 @@ def match_from_result(result: Mapping) -> EpisodeMatch:
     process_file / process_file_group return, CLI runs included)."""
     status = result.get("status", "skipped")
     episode = result.get("episode")
-    if status in _MATCHED_STATUSES and episode:
-        method: Method = "ai_fallback" if result.get("ai_picked") else "direct"
+    if status in _MATCHED_STATUSES and episode and result.get("method") == "title_card":
+        method: Method = "title_card"
+    elif status in _MATCHED_STATUSES and episode:
+        method = "ai_fallback" if result.get("ai_picked") else "direct"
     elif status == "filled" and episode:
         method = "filled"
     else:
@@ -188,7 +195,7 @@ def match_from_result(result: Mapping) -> EpisodeMatch:
         if result.get(name) is not None:
             evidence[name] = round(result[name], 4)
     for name in ("transcript_source", "words", "video_seconds", "window", "forced",
-                 "group_confirmed", "ai_response", "fill_note", "audio"):
+                 "group_confirmed", "ai_response", "fill_note", "audio", "title_card"):
         if result.get(name) is not None:
             evidence[name] = result[name]
 
@@ -278,6 +285,48 @@ def load_show(
             elif tmdb_eps:
                 show.episodes = tmdb_eps
     return show
+
+
+_PLACEHOLDER_TITLE = re.compile(r"^\s*(第\s*\d+\s*[話回]|제?\s*\d+\s*[화회]|episode\s*\d+|エピソード\s*\d+|에피소드\s*\d+)\s*$",
+                                re.IGNORECASE)
+
+
+def add_original_titles(show: Show, season: Optional[int], tmdb_api_key: Optional[str]) -> list[str]:
+    """For a show TMDB says is Japanese or Korean (title_cards.LANGUAGES), each episode's title in that language,
+    added as ep["titles"][lang] (a title card shows it, not the English name). Returns the languages added; none
+    without a TMDB key and id, for an English show, or when TMDB has only placeholders ("第1話", "Episode 1")."""
+    if not tmdb_api_key or show.tmdb_id is None or not show.episodes:
+        return []
+    try:
+        if show.language is None:
+            r = requests.get(f"{engine.TMDB_BASE}/tv/{show.tmdb_id}", params={"api_key": tmdb_api_key}, timeout=10)
+            r.raise_for_status()
+            show.language = r.json().get("original_language") or ""
+        tag = title_cards_mod.LANGUAGES.get(show.language or "")
+        if not tag:
+            return []
+        seasons = sorted({ep["season"] for ep in show.episodes if season is None or ep["season"] == season})
+        names: dict[tuple[int, int], str] = {}
+        for s in seasons:
+            r = requests.get(f"{engine.TMDB_BASE}/tv/{show.tmdb_id}/season/{s}",
+                             params={"api_key": tmdb_api_key, "language": tag}, timeout=10)
+            if r.status_code == 404:
+                continue
+            r.raise_for_status()
+            for ep in r.json().get("episodes", []):
+                name = (ep.get("name") or "").strip()
+                if name and not _PLACEHOLDER_TITLE.match(name):
+                    names[(ep["season_number"], ep["episode_number"])] = name
+    except Exception as exc:
+        log.error(f"TMDB {show.language or 'original'} titles of show {show.tmdb_id} failed: {exc}")
+        return []
+    added = 0
+    for ep in show.episodes:
+        name = names.get((ep["season"], ep["number"]))
+        if name and name != ep.get("name"):
+            ep.setdefault("titles", {})[show.language] = name
+            added += 1
+    return [show.language] if added else []
 
 
 # ---------------------------------------------------------------------------
@@ -370,9 +419,17 @@ def identify(
     exclude_named: bool = True,
     config: Optional[IdentifyConfig] = None,
     progress: Optional[Progress] = None,
+    title_cards: Optional[Union[TitleCards, Mapping]] = None,
+    ocr: Optional[Ocr] = None,
 ) -> list[EpisodeMatch]:
     """Identify the episodes in folder (a season folder, or a show folder with
     season subfolders) and return one EpisodeMatch per file. Never renames.
+
+    title_cards is a show's check_title_cards() verdict. When it found titles,
+    each file's title is read first (with ocr; tesseract by default), and a sure
+    one decides the file (method "title_card"). Only the other files go through
+    dialogue, against the episodes no title took, so a season whose titles all
+    read never logs in to OpenSubtitles.
 
     The show is `show` when given, else looked up by tvmaze_id / tmdb_id, else
     by show_name or the folder's name (first search hit). season defaults to
@@ -403,14 +460,13 @@ def identify(
         raise IdentifyError(f"no episodes found for {show.name or show_name or inferred_name!r}"
                             + (f" season {season}" if season is not None else ""))
 
-    if not (config.opensubtitles_api_key and config.opensubtitles_username
-            and config.opensubtitles_password):
-        raise IdentifyError("OpenSubtitles credentials are missing (OPENSUBTITLES_API_KEY, "
-                            "OPENSUBTITLES_USERNAME, OPENSUBTITLES_PASSWORD)")
-    token = engine.os_login(config.opensubtitles_api_key, config.opensubtitles_username,
-                            config.opensubtitles_password)
-    if not token:
-        raise IdentifyError("OpenSubtitles login failed")
+    cards = TitleCards.from_dict(title_cards) if isinstance(title_cards, Mapping) else title_cards
+    by_title = cards is not None and cards.found
+    if by_title and cards.languages and not title_cards_mod.title_languages(episodes):
+        add_original_titles(show, season, config.tmdb_api_key)  # the check read them: look for them again
+    subs = _Subtitles(config, show.name)
+    if not by_title:
+        subs.login()  # the credentials are checked before anything is read, as always
 
     ai_api_key = config.anthropic_api_key if config.ai == "claude" else None
     local_ai_model = config.local_ai_model if config.ai == "local" else None
@@ -423,14 +479,9 @@ def identify(
     except OSError:
         cache_dir = Path(tempfile.gettempdir()) / "subtitle_cache" / folder.name
         cache_dir.mkdir(parents=True, exist_ok=True)
+    subs.cache_dir = cache_dir
     if config.log_dir:
         Path(config.log_dir).mkdir(parents=True, exist_ok=True)
-
-    references = engine.prefetch_reference_subtitles(
-        config.opensubtitles_api_key, token, show.name, episodes, cache_dir)
-    if not references and not (ai_api_key or local_ai_model):
-        raise IdentifyError("no reference subtitles on OpenSubtitles for this season, and no AI "
-                            "fallback to identify by")
 
     if files is None:
         paths = engine.find_video_files(folder, force=True)
@@ -447,16 +498,46 @@ def identify(
     for p in paths:
         groups.setdefault(engine.infer_file_season(p, folder, season), []).append(p)
 
-    results: list[dict] = []
-    matched_this_run: set[str] = set()
-    ollama = engine.ollama_start(config.local_ai_url) if local_ai_model else None
-    try:
+    def candidates(file_season: Optional[int], taken_too: set = frozenset()) -> list[dict]:
+        taken = claimed.get(file_season, set()) if file_season is not None else set()
+        return sorted((ep for ep in episodes if (file_season is None or ep["season"] == file_season)
+                       and ep["number"] not in taken and (ep["season"], ep["number"]) not in taken_too),
+                      key=lambda ep: ep["number"])
+
+    # 1. The title on screen, for a show whose titles were found readable (title_cards.check)
+    titled: dict[Path, dict] = {}      # file -> its result
+    unsure: dict[Path, dict] = {}      # file -> the title read that didn't decide, as evidence
+    if by_title:
         with _tempdir(config.temp_dir):
             for file_season, group in groups.items():
-                season_eps = [ep for ep in episodes if file_season is None or ep["season"] == file_season]
-                taken = claimed.get(file_season, set()) if file_season is not None else set()
-                season_eps = sorted((ep for ep in season_eps if ep["number"] not in taken),
-                                    key=lambda ep: ep["number"])
+                hits = title_cards_mod.identify_files(group, candidates(file_season), cards, ocr=ocr,
+                                                      progress=progress)
+                for p, hit in hits.items():
+                    if hit.sure:
+                        titled[p] = _title_result(p, hit, episodes)
+                    else:
+                        unsure[p] = hit.to_dict()
+    by_title_keys = {(r["episode"]["season"], r["episode"]["number"]) for r in titled.values()}
+
+    # 2. Dialogue, for every other file: references only for the episodes no title took
+    results: list[dict] = []
+    rest = {k: [p for p in g if p not in titled] for k, g in groups.items()}
+    rest = {k: g for k, g in rest.items() if g}
+    references: dict[str, Path] = {}
+    matched_this_run: set[str] = set()
+    ollama = engine.ollama_start(config.local_ai_url) if (local_ai_model and rest) else None
+    try:
+        if rest:
+            subs.login()
+            wanted = [ep for ep in episodes if (ep["season"], ep["number"]) not in by_title_keys]
+            references = engine.prefetch_reference_subtitles(
+                config.opensubtitles_api_key, subs.token, show.name, wanted, cache_dir)
+            if not references and not (ai_api_key or local_ai_model):
+                raise IdentifyError("no reference subtitles on OpenSubtitles for this season, and no AI "
+                                    "fallback to identify by")
+        with _tempdir(config.temp_dir):
+            for file_season, group in rest.items():
+                season_eps = candidates(file_season, by_title_keys)
                 if not season_eps:
                     results.extend({"file": p.name, "path": str(p), "status": "skipped",
                                     "matched": None, "confidence": 0.0} for p in group)
@@ -470,7 +551,7 @@ def identify(
                     ai_api_key=ai_api_key,
                     local_ai_model=local_ai_model,
                     os_api_key=config.opensubtitles_api_key,
-                    os_token=token,
+                    os_token=subs.token,
                     cache_dir=cache_dir,
                     matched_this_run=matched_this_run,
                     pending_renames=[],
@@ -480,18 +561,114 @@ def identify(
                                               disc_totals, disc_window),
                     file_discs=[engine.infer_disc_number(p, folder) for p in group],
                 ))
+            for r in results:
+                if r.get("path") and Path(r["path"]) in unsure:
+                    r["title_card"] = unsure[Path(r["path"])]
+            if titled:  # in the order the files were given
+                order = {p: i for i, p in enumerate(paths)}
+                results = sorted(results + list(titled.values()),
+                                 key=lambda r: order.get(Path(r.get("path") or ""), len(order)))
             if config.audio_tracks:  # the files whose text came from subtitles weren't checked yet
                 texts = _reference_texts(references)
                 for i, r in enumerate(results):
                     if not r.get("audio") and r.get("path"):
                         if progress is not None:
                             progress(f"audio tracks of {Path(r['path']).name}", i / max(len(results), 1))
-                        found = _audio_or_none(Path(r["path"]), config, texts)
+                        refs = subs.episode_texts(r["episode"]) if r.get("method") == "title_card" else texts
+                        found = _audio_or_none(Path(r["path"]), config, refs)
                         if found is not None:
                             r["audio"] = found.to_dict()
     finally:
         engine.ollama_stop(ollama)
     return matches_from_results(results)
+
+
+class _Subtitles:
+    """OpenSubtitles for one identify() run: logged in only when something needs it."""
+
+    def __init__(self, config: IdentifyConfig, show_name: str) -> None:
+        self.config = config
+        self.show_name = show_name
+        self.token: Optional[str] = None
+        self.cache_dir: Optional[Path] = None
+
+    def login(self) -> str:
+        if self.token:
+            return self.token
+        c = self.config
+        if not (c.opensubtitles_api_key and c.opensubtitles_username and c.opensubtitles_password):
+            raise IdentifyError("OpenSubtitles credentials are missing (OPENSUBTITLES_API_KEY, "
+                                "OPENSUBTITLES_USERNAME, OPENSUBTITLES_PASSWORD)")
+        self.token = engine.os_login(c.opensubtitles_api_key, c.opensubtitles_username, c.opensubtitles_password)
+        if not self.token:
+            raise IdentifyError("OpenSubtitles login failed")
+        return self.token
+
+    def episode_texts(self, episode: Mapping) -> Callable[[], list[str]]:
+        """One episode's reference subtitle as text, fetched (one download) only if a tie asks for it."""
+        cache: list[str] = []
+
+        def load() -> list[str]:
+            if not cache and self.cache_dir is not None:
+                try:
+                    srt, _ = engine.get_reference_subtitle(
+                        self.config.opensubtitles_api_key, self.login(), self.show_name,
+                        int(episode["season"]), int(episode["number"]), self.cache_dir)
+                except Exception as exc:  # a tie stays unsure; the identification stands
+                    log.warning(f"  No reference subtitle for the audio check: {exc}")
+                    srt = None
+                if srt is not None:
+                    cache.append(engine.srt_to_text(Path(srt)))
+            return cache
+        return load
+
+
+def _title_result(path: Path, hit: TitleHit, episodes: Sequence[Mapping]) -> dict:
+    """An engine-style result dict for a file its title card identified."""
+    ep = next(e for e in episodes if (e["season"], e["number"]) == (hit.season, hit.episode))
+    return {"file": path.name, "path": str(path), "status": "matched", "method": "title_card", "episode": ep,
+            "confidence": hit.score, "title_card": hit.to_dict(),
+            "top_scores": [(hit.key, hit.title, hit.score)] + ([(
+                f"S{hit.runner_up['season']:02d}E{hit.runner_up['episode']:02d}", hit.runner_up.get("title") or "",
+                hit.runner_up["score"])] if hit.runner_up else [])}
+
+
+# ---------------------------------------------------------------------------
+# Title cards
+# ---------------------------------------------------------------------------
+def check_title_cards(
+    files: Sequence[Union[str, Path]],
+    *,
+    show: Optional[Show] = None,
+    show_name: Optional[str] = None,
+    tvmaze_id: Optional[int] = None,
+    tmdb_id: Optional[int] = None,
+    season: Optional[int] = None,
+    config: Optional[IdentifyConfig] = None,
+    ocr: Optional[Ocr] = None,
+    frames_dir: Optional[Union[str, Path]] = None,
+    samples: int = title_cards_mod.SAMPLE_FILES,
+    progress: Optional[Progress] = None,
+) -> TitleCards:
+    """Whether a show's files show the episode's title on screen (episort.title_cards.check), read from a few
+    of files (spread over the list) against the show's episode titles (season's, or all with season=None).
+    A Japanese or Korean show's titles in that language are looked for too (add_original_titles; needs the TMDB
+    key). Pass the verdict to identify(title_cards=...). With frames_dir, the frame each title was read on is
+    saved there for someone to look at. Costs no OpenSubtitles downloads."""
+    config = config or IdentifyConfig.from_env()
+    if show is None:
+        show = load_show(name=show_name, tvmaze_id=tvmaze_id, tmdb_id=tmdb_id, season=season,
+                         tmdb_api_key=config.tmdb_api_key)
+    if not title_cards_mod.title_languages(show.episodes):
+        add_original_titles(show, season, config.tmdb_api_key)
+    episodes = [ep for ep in show.episodes if season is None or ep["season"] == season]
+    if not episodes:
+        raise IdentifyError(f"no episodes found for {show.name or show_name!r}"
+                            + (f" season {season}" if season is not None else ""))
+    with _tempdir(config.temp_dir):
+        return title_cards_mod.check([Path(f) for f in files], episodes, ocr=ocr,
+                                     frames_dir=Path(frames_dir) if frames_dir else None, samples=samples,
+                                     progress=progress)
 
 
 # ---------------------------------------------------------------------------
